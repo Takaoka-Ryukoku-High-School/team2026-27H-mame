@@ -1,8 +1,10 @@
 import asyncio
 import base64
 from collections import Counter
+from decimal import Decimal
 import io
 import json
+import random
 import re
 import unicodedata
 from datetime import date
@@ -252,6 +254,38 @@ def extract_question_text(image_bytes):
 
 def normalize_answer(text):
     return "".join(unicodedata.normalize("NFKC", text).split()).casefold()
+
+
+def question_answer_choices(problem):
+    answer = problem["answer"].strip()
+    distractors = problem.get("distractors", [])
+    choices = [answer]
+    if isinstance(distractors, list):
+        choices.extend(
+            item.strip()
+            for item in distractors
+            if isinstance(item, str) and item.strip()
+        )
+    if len(choices) == 1 and re.fullmatch(r"[+-]?\d+(?:\.\d+)?", normalize_answer(answer)):
+        numeric_answer = Decimal(normalize_answer(answer))
+        decimal_places = len(normalize_answer(answer).partition(".")[2])
+        step = Decimal(1).scaleb(-decimal_places)
+        choices.extend(
+            format(numeric_answer + (step * offset), f".{decimal_places}f")
+            for offset in (-2, -1, 1)
+        )
+
+    unique_choices = []
+    seen_choices = set()
+    for choice in choices:
+        key = normalize_answer(choice)
+        if key and key not in seen_choices:
+            seen_choices.add(key)
+            unique_choices.append(choice)
+    if len(unique_choices) < 2:
+        return []
+    random.shuffle(unique_choices)
+    return unique_choices
 
 
 def problem_point_reward(weak_problems, problem, is_correct):
@@ -543,6 +577,16 @@ def main(page: ft.Page):
         bgcolor=WHITE,
         visible=False,
     )
+    distractors_text_input = ft.TextField(
+        label="誤答選択肢（文章問題用・1行に1つ）",
+        multiline=True,
+        min_lines=2,
+        max_lines=4,
+        border_color="#D4DED5",
+        focused_border_color=GREEN,
+        bgcolor=WHITE,
+        visible=False,
+    )
     solution_text_input = ft.TextField(
         label="解き方の解説（答え合わせの後に表示）",
         multiline=True,
@@ -584,6 +628,8 @@ def main(page: ft.Page):
     answer_revealed = False
     answer_checked = False
     photo_points_awarded = False
+    photo_choice_options = []
+    photo_visible_choice_count = 0
     predicted_test_questions = []
     predicted_test_index = 0
     predicted_test_score = 0
@@ -591,6 +637,8 @@ def main(page: ft.Page):
     predicted_test_answer_revealed = False
     predicted_test_answer_seen = False
     predicted_test_title = "テスト"
+    predicted_test_choice_options = []
+    predicted_test_visible_choice_count = 0
     predicted_test_answer_input = ft.TextField(
         label="あなたの解答",
         multiline=True,
@@ -623,6 +671,7 @@ def main(page: ft.Page):
         question_text_input.visible = False
         topic_text_input.visible = False
         answer_text_input.visible = False
+        distractors_text_input.visible = False
         solution_text_input.visible = False
         make_photo_problem_button.visible = False
         if selected.bytes is None:
@@ -672,6 +721,8 @@ def main(page: ft.Page):
         topic_text_input.visible = True
         answer_text_input.value = ""
         answer_text_input.visible = True
+        distractors_text_input.value = ""
+        distractors_text_input.visible = True
         solution_text_input.value = ""
         solution_text_input.visible = True
         make_photo_problem_button.visible = True
@@ -681,6 +732,7 @@ def main(page: ft.Page):
 
     def show_problem(event):
         nonlocal active_problem, answer_revealed, answer_checked, photo_points_awarded
+        nonlocal photo_choice_options, photo_visible_choice_count
         question = (question_text_input.value or "").strip()
         if not question:
             photo_status.value = "問題文が空です。写真を撮り直すか、問題文を入力してください。"
@@ -710,6 +762,11 @@ def main(page: ft.Page):
             "solution": solution,
             "topic": topic,
             "grade": selected_grade,
+            "distractors": [
+                choice.strip()
+                for choice in (distractors_text_input.value or "").splitlines()
+                if choice.strip()
+            ],
         }
         question_key = normalize_answer(question)
         existing_index = next(
@@ -745,12 +802,26 @@ def main(page: ft.Page):
         answer_revealed = False
         answer_checked = False
         photo_points_awarded = False
+        photo_choice_options = question_answer_choices(active_problem)
+        photo_visible_choice_count = min(1, len(photo_choice_options))
         photo_answer_input.value = ""
         photo_answer_feedback.value = ""
         photo_answer_feedback.visible = False
         photo_status.value = "問題を出題しました。考えてから答えを確認しましょう。"
         photo_status.color = GREEN
         render_photo_problem()
+
+    def reveal_next_photo_choice(event):
+        nonlocal photo_visible_choice_count
+        photo_visible_choice_count = min(
+            photo_visible_choice_count + 1,
+            len(photo_choice_options),
+        )
+        render_photo_problem()
+
+    def select_photo_choice(event, choice):
+        photo_answer_input.value = choice
+        check_photo_answer(event)
 
     def check_photo_answer(event):
         nonlocal answer_revealed, answer_checked, photo_points_awarded
@@ -981,7 +1052,8 @@ def main(page: ft.Page):
         nonlocal predicted_test_questions, predicted_test_index
         nonlocal predicted_test_score, predicted_test_answered
         nonlocal predicted_test_answer_revealed, predicted_test_answer_seen
-        nonlocal predicted_test_title
+        nonlocal predicted_test_title, predicted_test_choice_options
+        nonlocal predicted_test_visible_choice_count
         predicted_test_questions = [item.copy() for item in questions]
         predicted_test_index = 0
         predicted_test_score = 0
@@ -991,6 +1063,11 @@ def main(page: ft.Page):
         predicted_test_title = title
         predicted_test_answer_input.value = ""
         predicted_test_feedback.value = ""
+        if predicted_test_questions:
+            predicted_test_choice_options = question_answer_choices(predicted_test_questions[0])
+        else:
+            predicted_test_choice_options = []
+        predicted_test_visible_choice_count = min(1, len(predicted_test_choice_options))
         render_predicted_test()
 
     def reveal_predicted_test_answer(event):
@@ -1002,11 +1079,24 @@ def main(page: ft.Page):
         render_predicted_test()
 
     def retry_predicted_test_question(event):
-        nonlocal predicted_test_answer_revealed
+        nonlocal predicted_test_answer_revealed, predicted_test_visible_choice_count
         predicted_test_answer_revealed = False
         predicted_test_answer_input.value = ""
         predicted_test_feedback.value = ""
+        predicted_test_visible_choice_count = min(1, len(predicted_test_choice_options))
         render_predicted_test()
+
+    def reveal_next_predicted_test_choice(event):
+        nonlocal predicted_test_visible_choice_count
+        predicted_test_visible_choice_count = min(
+            predicted_test_visible_choice_count + 1,
+            len(predicted_test_choice_options),
+        )
+        render_predicted_test()
+
+    def select_predicted_test_choice(event, choice):
+        predicted_test_answer_input.value = choice
+        answer_predicted_test(event)
 
     def answer_predicted_test(event):
         nonlocal predicted_test_score, predicted_test_answered
@@ -1060,12 +1150,20 @@ def main(page: ft.Page):
     def advance_predicted_test(event):
         nonlocal predicted_test_index, predicted_test_answered
         nonlocal predicted_test_answer_revealed, predicted_test_answer_seen
+        nonlocal predicted_test_choice_options, predicted_test_visible_choice_count
         predicted_test_index += 1
         predicted_test_answered = False
         predicted_test_answer_revealed = False
         predicted_test_answer_seen = False
         predicted_test_answer_input.value = ""
         predicted_test_feedback.value = ""
+        if predicted_test_index < len(predicted_test_questions):
+            predicted_test_choice_options = question_answer_choices(
+                predicted_test_questions[predicted_test_index]
+            )
+        else:
+            predicted_test_choice_options = []
+        predicted_test_visible_choice_count = min(1, len(predicted_test_choice_options))
         render_predicted_test()
 
     def render_predicted_test():
@@ -1101,8 +1199,42 @@ def main(page: ft.Page):
                 weight=ft.FontWeight.BOLD,
             ),
             ft.Text(problem["question"], size=16, color=INK, weight=ft.FontWeight.W_600),
-            predicted_test_answer_input,
         ]
+        predicted_test_answer_input.visible = not predicted_test_choice_options
+        if not predicted_test_answered and not predicted_test_answer_revealed:
+            if predicted_test_choice_options:
+                predicted_test_panel.controls.append(
+                    ft.Text(
+                        f"選択肢を1つずつ表示します（{predicted_test_visible_choice_count} / {len(predicted_test_choice_options)}）",
+                        size=11,
+                        color=MUTED,
+                    )
+                )
+                predicted_test_panel.controls.extend(
+                    ft.Button(
+                        choice,
+                        on_click=lambda event, item=choice: select_predicted_test_choice(event, item),
+                        bgcolor=WHITE,
+                        color=INK,
+                        style=ft.ButtonStyle(
+                            shape=ft.RoundedRectangleBorder(radius=6),
+                            side=ft.BorderSide(1, "#D4DED5"),
+                        ),
+                    )
+                    for choice in predicted_test_choice_options[:predicted_test_visible_choice_count]
+                )
+                if predicted_test_visible_choice_count < len(predicted_test_choice_options):
+                    predicted_test_panel.controls.append(
+                        ft.Button(
+                            "次の選択肢を表示",
+                            on_click=reveal_next_predicted_test_choice,
+                            bgcolor=GREEN_LIGHT,
+                            color=GREEN,
+                            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=6)),
+                        )
+                    )
+            else:
+                predicted_test_panel.controls.append(predicted_test_answer_input)
         if predicted_test_answered:
             predicted_test_panel.controls.extend(
                 [
@@ -1160,15 +1292,16 @@ def main(page: ft.Page):
                 ]
             )
         else:
-            predicted_test_panel.controls.append(
-                ft.Button(
-                    "答え合わせ",
-                    on_click=answer_predicted_test,
-                    bgcolor=GREEN,
-                    color="white",
-                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=6)),
+            if not predicted_test_choice_options:
+                predicted_test_panel.controls.append(
+                    ft.Button(
+                        "答え合わせ",
+                        on_click=answer_predicted_test,
+                        bgcolor=GREEN,
+                        color="white",
+                        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=6)),
+                    )
                 )
-            )
             predicted_test_panel.controls.append(
                 ft.Button(
                     "答えを見る（詰まったとき）",
@@ -1425,8 +1558,42 @@ def main(page: ft.Page):
                     border=ft.Border.all(1, "#E3E3D9"),
                     border_radius=8,
                 ),
-                photo_answer_input,
             ]
+            photo_answer_input.visible = not photo_choice_options
+            if not answer_checked:
+                if photo_choice_options:
+                    photo_problem.controls.append(
+                        ft.Text(
+                            f"選択肢を1つずつ表示します（{photo_visible_choice_count} / {len(photo_choice_options)}）",
+                            size=11,
+                            color=MUTED,
+                        )
+                    )
+                    photo_problem.controls.extend(
+                        ft.Button(
+                            choice,
+                            on_click=lambda event, item=choice: select_photo_choice(event, item),
+                            bgcolor=WHITE,
+                            color=INK,
+                            style=ft.ButtonStyle(
+                                shape=ft.RoundedRectangleBorder(radius=6),
+                                side=ft.BorderSide(1, "#D4DED5"),
+                            ),
+                        )
+                        for choice in photo_choice_options[:photo_visible_choice_count]
+                    )
+                    if photo_visible_choice_count < len(photo_choice_options):
+                        photo_problem.controls.append(
+                            ft.Button(
+                                "次の選択肢を表示",
+                                on_click=reveal_next_photo_choice,
+                                bgcolor=GREEN_LIGHT,
+                                color=GREEN,
+                                style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=6)),
+                            )
+                        )
+                else:
+                    photo_problem.controls.append(photo_answer_input)
             if active_problem["answer"]:
                 photo_problem.controls.extend(
                     [
@@ -1435,16 +1602,19 @@ def main(page: ft.Page):
                             size=11,
                             color=MUTED,
                         ),
+                    ]
+                )
+                if not photo_choice_options:
+                    photo_problem.controls.append(
                         ft.Button(
                             "答え合わせ",
                             on_click=check_photo_answer,
                             bgcolor=GREEN,
                             color="white",
                             style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=6)),
-                        ),
-                        photo_answer_feedback,
-                    ]
-                )
+                        )
+                    )
+                photo_problem.controls.append(photo_answer_feedback)
                 if answer_revealed:
                     photo_problem.controls.append(
                         ft.Container(
@@ -1838,6 +2008,12 @@ def main(page: ft.Page):
                         question_text_input,
                         topic_text_input,
                         answer_text_input,
+                        distractors_text_input,
+                        ft.Text(
+                            "数値の答えは誤答候補を自動生成します。文章問題は候補を入力すると選択式になります。",
+                            size=11,
+                            color=MUTED,
+                        ),
                         solution_text_input,
                         make_photo_problem_button,
                         ft.Divider(height=1, color="#E3E3D9"),
@@ -1896,18 +2072,85 @@ def main(page: ft.Page):
         spacing=20,
     )
     app_container = ft.Container(content=content, width=760, padding=ft.Padding.only(top=18, bottom=32))
+    start_button = ft.Button(
+        "スタート",
+        icon=ft.Icons.PLAY_ARROW,
+        on_click=lambda event: start_app(),
+        bgcolor=GREEN,
+        color="white",
+        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8), padding=18),
+    )
+    welcome_container = ft.Container(
+        content=ft.Column(
+            [
+                ft.Container(
+                    content=ft.Column(
+                        [
+                            ft.Container(
+                                content=ft.Text(
+                                    "学",
+                                    color="white",
+                                    size=20,
+                                    weight=ft.FontWeight.BOLD,
+                                ),
+                                width=48,
+                                height=48,
+                                bgcolor=GREEN,
+                                border_radius=24,
+                                alignment=ft.Alignment.CENTER,
+                            ),
+                            ft.Text(
+                                "テスト攻略ラボ",
+                                size=30,
+                                color=INK,
+                                weight=ft.FontWeight.W_600,
+                                text_align=ft.TextAlign.CENTER,
+                            ),
+                            ft.Text(
+                                "テスト勉強のコツを学んで、過去問に挑戦しよう。",
+                                size=14,
+                                color=MUTED,
+                                text_align=ft.TextAlign.CENTER,
+                            ),
+                            start_button,
+                        ],
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        spacing=18,
+                    ),
+                    padding=32,
+                    bgcolor=WHITE,
+                    border=ft.Border.all(1, "#E3E3D9"),
+                    border_radius=12,
+                )
+            ],
+            width=760,
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            alignment=ft.MainAxisAlignment.CENTER,
+        ),
+        width=760,
+        padding=ft.Padding.only(top=48, bottom=32),
+        expand=True,
+    )
+
+    def start_app():
+        welcome_container.visible = False
+        app_container.visible = True
+        page.update()
 
     def resize_page(event):
         viewport_width = page.width or 808
         page.padding = 12 if viewport_width < 520 else 24
         content_width = min(760, max(272, viewport_width - page.padding * 2))
+        welcome_container.width = content_width
+        welcome_container.content.width = content_width
         app_container.width = content_width
         content.width = content_width
         lesson_layout.controls[0].width = min(300, content_width)
         page.update()
 
     page.on_resize = resize_page
-    page.add(app_container)
+    app_container.visible = False
+    page.add(welcome_container, app_container)
     render_progress()
     render_lessons()
     refresh_range_selector()
